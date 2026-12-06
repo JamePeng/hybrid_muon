@@ -70,7 +70,7 @@ print(inspect_model(model))  # Set verbose=True to list all grouped tensors.
 
 以 Qwen3.5 的多词元预测（multi-token prediction，MTP）头为例，`mtp.layers.0.self_attn.q_proj.weight` 使用 Muon，`mtp.fc.weight` 使用带衰减的 AdamW，`mtp.norm.weight` 使用零衰减 AdamW。请将已挂载 MTP 头的模型传入优化器。适配其他架构时，可用快速开始示例中的 `param_names` 核对分组。即使使用适配器（adapters），也至少要有一个匹配的投影权重参与训练，才能成功构造优化器。[Qwen3、Qwen3.5 和 Qwen3.8-27B 的层结构与预期分组数量（英文）](docs/qwen-models.md)
 
-### Qwen3.5-4B 监督微调（SFT）中的六个投影例外
+### Qwen3.5-4B 监督微调（SFT）的六个投影例外与独立 MTP 训练阶段
 
 在 Qwen3.5-4B 的监督微调（supervised fine-tuning，SFT）实验中，作者观察到，使用较高的 Muon 学习率更新下表六个文本解码器矩阵时，模型会出现循环生成（repetitive generation）。作者在训练脚本中将这六个矩阵分给 AdamW，基础学习率（base learning rate）为 `1.5e-5`，权重衰减（weight decay）为 `0.01`。其余选中使用 Muon 的文本解码器投影采用 `native` 缩放，基础学习率为 `5e-5`。这些逐层例外由训练脚本设置，下方的检查点预检示例展示的是优化器包的默认分组。
 
@@ -79,6 +79,11 @@ print(inspect_model(model))  # Set verbose=True to list all grouped tensors.
 | `self_attn.o_proj.weight` | 11, 15, 31 |
 | `mlp.down_proj.weight` | 19, 22 |
 | `linear_attn.out_proj.weight` | 21 |
+
+在作者的 Qwen3.5-4B 监督微调实验中，联合训练主干（backbone）和 MTP 头时，训练效果更差。联合训练时，MTP 损失会沿主干的隐藏状态（hidden states）反向传播（backpropagation），因此上表六个投影会同时接收两个训练目标的梯度。作者观察到，这似乎放大了这些投影对参数更新的敏感性。在这组实验中，分两个阶段训练得到的结果更可靠。
+
+1. 关闭 MTP，按上表配置投影，用下一词元预测（next-token prediction）目标微调主干。
+2. 加载微调后的主干并冻结其参数，包括共享词元嵌入（shared token embeddings）和输出头（output head）。挂载预训练的 MTP 头，用 MTP 损失仅更新该头的专属参数。
 
 ### Qwen 检查点预检示例
 

@@ -70,7 +70,7 @@ The optimizer reads `model.named_parameters()` once, skips frozen parameters, an
 
 For example, in a Qwen3.5 multi-token prediction (MTP) head, `mtp.layers.0.self_attn.q_proj.weight` matches Muon, `mtp.fc.weight` receives AdamW with decay, and `mtp.norm.weight` receives AdamW with zero decay. Pass the model that owns the attached head. For another architecture, inspect `param_names` in the quick start. Construction requires at least one trainable matching projection, including when using adapters. [Layer maps and expected group counts for Qwen3, Qwen3.5, and Qwen3.8-27B](docs/qwen-models.md)
 
-### Qwen3.5-4B SFT: six projection overrides
+### Qwen3.5-4B SFT with six projection overrides and a separate MTP stage
 
 In Qwen3.5-4B supervised fine-tuning (SFT), the project author observed repetitive generation when the six text decoder matrices below were updated with a higher Muon learning rate. The author's training script assigns them to AdamW with a base learning rate of `1.5e-5` and weight decay of `0.01`. Other selected text decoder projections use Muon with `native` scaling and a base learning rate of `5e-5`. These layer-specific overrides are applied in the training script; the checkpoint inspection examples below show the package defaults.
 
@@ -79,6 +79,11 @@ In Qwen3.5-4B supervised fine-tuning (SFT), the project author observed repetiti
 | `self_attn.o_proj.weight` | 11, 15, 31 |
 | `mlp.down_proj.weight` | 19, 22 |
 | `linear_attn.out_proj.weight` | 21 |
+
+In the author's Qwen3.5-4B SFT experiments, training the backbone and MTP head together produced worse results. During joint training, the MTP loss backpropagates through the backbone hidden states, so the six projections above receive gradients from both objectives. The author observed that this appeared to amplify their sensitivity. Two separate training stages gave more reliable results in these runs.
+
+1. Fine-tune the backbone on next-token prediction with MTP disabled, using the projection overrides above.
+2. Load the fine-tuned backbone and freeze it, including the shared token embeddings and output head. Attach the pretrained MTP head and update only its parameters on the MTP loss.
 
 ### Qwen checkpoint inspection examples
 

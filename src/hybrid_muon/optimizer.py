@@ -1,8 +1,13 @@
 """Hybrid Muon/AdamW for dense Qwen-style language models."""
 
 import math
+from collections.abc import Mapping
+from functools import partial
+from numbers import Real
 
 import torch
+
+from .grouping import plan_groups, projection_suffixes
 
 DEFAULT_ADAMW_LR = 1.5e-5
 DEFAULT_ADAMW_WEIGHT_DECAY = 0.01
@@ -54,27 +59,36 @@ class HybridMuonAdamW(torch.optim.Optimizer):
     )
 
     @classmethod
-    def parameter_group(cls, name, ndim):
+    def parameter_group(cls, name, ndim, *, suffixes=None):
         """Classify a trainable parameter by its model name and rank."""
-        if ndim == 2 and ".layers." in name and name.endswith(cls.MUON_SUFFIXES):
+        if suffixes is None:
+            suffixes = cls.MUON_SUFFIXES
+        if ndim == 2 and ".layers." in name and name.endswith(suffixes):
             return "muon"
         if ndim <= 1 or any(s in name for s in ("norm", "bias", "embed_tokens", "lm_head")):
             return "adamw_no_decay"
         return "adamw_decay"
 
-    def __init__(self, model, muon_config=None, adamw_lr=None, adamw_weight_decay=None):
+    @classmethod
+    def _plan(
+        cls, tensors, muon_config=None, adamw_lr=None, adamw_weight_decay=None,
+        *, muon_projections=None, group_rules=(),
+    ):
         cfg = MUON_CONFIG.copy()
         if muon_config is not None:
+            if not isinstance(muon_config, Mapping):
+                raise TypeError("muon_config must be a mapping")
             unknown = set(muon_config) - cfg.keys()
             if unknown:
                 raise ValueError(f"Unknown Muon options: {sorted(unknown)}")
             cfg.update(muon_config)
         if (
             cfg["scale_mode"] not in ("native", "paper")
-            or not isinstance(cfg["ns_steps"], int)
+            or type(cfg["ns_steps"]) is not int
             or cfg["ns_steps"] < 1
             or not all(
-                math.isfinite(cfg[key])
+                isinstance(cfg[key], Real) and not isinstance(cfg[key], bool)
+                and math.isfinite(cfg[key])
                 for key in (
                     "lr",
                     "weight_decay",
@@ -90,46 +104,39 @@ class HybridMuonAdamW(torch.optim.Optimizer):
             or cfg["weight_decay"] < 0
         ):
             raise ValueError("Invalid Muon configuration")
-        buckets = {name: [] for name in ("muon", "adamw_decay", "adamw_no_decay")}
-        names = {name: [] for name in buckets}
-        for name, param in model.named_parameters():  # tied weights deduplicated
-            if not param.requires_grad:
-                continue
-            group = self.parameter_group(name, param.ndim)
-            buckets[group].append(param)
-            names[group].append(name)
-        if not buckets["muon"]:
-            raise ValueError("No trainable two-dimensional projection matched the Muon rules. Check the parameter names.")
         lr = DEFAULT_ADAMW_LR if adamw_lr is None else adamw_lr
         wd = (
             DEFAULT_ADAMW_WEIGHT_DECAY
             if adamw_weight_decay is None
             else adamw_weight_decay
         )
-        if not all(math.isfinite(v) and v >= 0 for v in (lr, wd)):
-            raise ValueError(
-                "AdamW learning rate and weight decay must be finite and nonnegative"
-            )
-        groups = [
-            dict(params=buckets["muon"], name="muon", param_names=names["muon"], **cfg)
-        ]
-        for name in ("adamw_decay", "adamw_no_decay"):
-            if buckets[name]:
-                groups.append(
-                    {
-                        "params": buckets[name],
-                        "name": name,
-                        "param_names": names[name],
-                        "lr": lr,
-                        "weight_decay": wd if name == "adamw_decay" else 0.0,
-                    }
-                )
+        classify = cls.parameter_group
+        if muon_projections is not None:
+            classify = partial(classify, suffixes=projection_suffixes(muon_projections))
+        return plan_groups(tensors, classify, cfg, lr, wd, group_rules)
+
+    def __init__(
+        self, model, muon_config=None, adamw_lr=None, adamw_weight_decay=None,
+        *, muon_projections=None, group_rules=(),
+    ):
+        """Replace the default projection list or add named groups with independent rates."""
+        params = dict(model.named_parameters())
+        tensors = {name: (p.shape, p.requires_grad) for name, p in params.items()}
+        plan, _, _ = self._plan(
+            tensors, muon_config, adamw_lr, adamw_weight_decay,
+            muon_projections=muon_projections, group_rules=group_rules,
+        )
+        groups = [group for group in plan.values() if group["param_names"]]
+        if not any(group["kind"] == "muon" for group in groups):
+            raise ValueError("No trainable two-dimensional projection matched the Muon rules. Check the parameter names.")
+        for group in groups:
+            group["params"] = [params[name] for name in group["param_names"]]
         super().__init__(groups, {})
         self._bind_adamw()
 
     def _bind_adamw(self):
         # Share actual group dictionaries: Trainer scheduler changes both LRs.
-        groups = [g for g in self.param_groups if g["name"] != "muon"]
+        groups = [g for g in self.param_groups if g["kind"] != "muon"]
         self.adamw = (
             torch.optim.AdamW(groups, betas=(0.9, 0.95), eps=1e-8) if groups else None
         )
@@ -138,13 +145,18 @@ class HybridMuonAdamW(torch.optim.Optimizer):
 
     def load_state_dict(self, state_dict):
         # Prevent silent state reassignment when grouping/order changes on resume.
+        if len(state_dict["param_groups"]) != len(self.param_groups):
+            raise ValueError("Checkpoint parameter group count does not match the current model")
         for old, new in zip(state_dict["param_groups"], self.param_groups):
             if (
                 old.get("param_names") != new["param_names"]
                 or old.get("name") != new["name"]
+                or old.get("kind", old.get("name")) != new["kind"]
             ):
                 raise ValueError("Checkpoint parameter groups do not match the current model")
         super().load_state_dict(state_dict)
+        for group in self.param_groups:
+            group.setdefault("kind", group["name"])  # 0.1.x used the kind as the name.
         self._bind_adamw()
 
     @torch.no_grad()
@@ -154,7 +166,7 @@ class HybridMuonAdamW(torch.optim.Optimizer):
             with torch.enable_grad():
                 loss = closure()
         for group in self.param_groups:
-            if group["name"] != "muon":
+            if group["kind"] != "muon":
                 continue
             for param in group["params"]:
                 if param.ndim != 2:

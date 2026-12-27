@@ -4,56 +4,56 @@ import json
 import math
 from pathlib import Path
 
-from .optimizer import DEFAULT_ADAMW_LR, DEFAULT_ADAMW_WEIGHT_DECAY, MUON_CONFIG, HybridMuonAdamW
+from .optimizer import HybridMuonAdamW
 
 
-def _report(title, tensors, verbose):
-    settings = {
-        "muon": (MUON_CONFIG["lr"], MUON_CONFIG["weight_decay"]),
-        "adamw_decay": (DEFAULT_ADAMW_LR, DEFAULT_ADAMW_WEIGHT_DECAY),
-        "adamw_no_decay": (DEFAULT_ADAMW_LR, 0.0),
-    }
-    groups = {group: [] for group in settings}
-    frozen = frozen_muon = 0
-    for name, shape, trainable in tensors:
-        group = HybridMuonAdamW.parameter_group(name, len(shape))
-        if trainable:
-            groups[group].append((name, tuple(shape)))
-        else:
-            frozen += 1
-            frozen_muon += group == "muon"
-
-    sizes = {group: sum(math.prod(shape) for _, shape in rows) for group, rows in groups.items()}
-    total = sum(sizes.values())
-    lines = [title, "Group           Tensors       Parameters    Share   Default LR    Decay"]
-    for group, (lr, decay) in settings.items():
-        rows = groups[group]
-        share = sizes[group] / total if total else 0
-        lines.append(f"{group:15} {len(rows):7} {sizes[group]:16,} {share:7.2%} {lr:12g} {decay:8g}")
-        for name, shape in (rows if verbose else rows[:2]):
-            lines.append(f"  {name}  {shape}")
+def _report(title, entries, verbose, options):
+    tensors = {name: (shape, trainable) for name, shape, trainable in entries}
+    groups, frozen, frozen_muon = HybridMuonAdamW._plan(tensors, **options)
+    total = sum(math.prod(shape) for shape, trainable in tensors.values() if trainable)
+    labels = [
+        g["name"] if g["name"] == g["kind"] else f"{g['name']} ({g['kind']})"
+        for g in groups.values()
+    ]
+    width = max(15, *map(len, labels))
+    lr_title = "Base LR" if options else "Default LR"
+    lines = [title, f"{'Group':{width}} Tensors       Parameters    Share {lr_title:>12}    Decay"]
+    muon_names = []
+    for group, label in zip(groups.values(), labels):
+        names = group["param_names"]
+        size = sum(math.prod(tensors[name][0]) for name in names)
+        share = size / total if total else 0
+        lines.append(
+            f"{label:{width}} {len(names):7} {size:16,} {share:7.2%} "
+            f"{group['lr']:12g} {group['weight_decay']:8g}"
+        )
+        show_all = verbose or (group["name"] != group["kind"] and len(names) <= 8)
+        for name in (names if show_all else names[:2]):
+            lines.append(f"  {name}  {tuple(tensors[name][0])}")
+        if group["kind"] == "muon":
+            muon_names.extend(names)
     if frozen:
         lines.append(f"Skipped {frozen} frozen tensors, including {frozen_muon} matching Muon projections.")
-    if not groups["muon"]:
+    if not muon_names:
         lines.append("No trainable Muon projections. Check frozen weights, tensor ranks and projection names.")
     fused_names = {"qkv", "qkv_proj", "query_key_value", "c_attn"}
     fused = [
-        name for name, shape in groups["adamw_decay"]
-        if len(shape) == 2 and fused_names.intersection(name.lower().split("."))
+        name for name in groups["adamw_decay"]["param_names"]
+        if len(tensors[name][0]) == 2 and fused_names.intersection(name.lower().split("."))
     ]
     if fused:
         lines.append(f"Review {len(fused)} possible fused projection(s), e.g. {fused[0]}. "
                      "Their names do not match the Muon rules; they use AdamW with decay.")
-    mtp = sum("mtp" in name.split(".") for name, _ in groups["muon"])
+    mtp = sum("mtp" in name.split(".") for name in muon_names)
     if mtp:
         lines.append(f"MTP: {mtp} matching projections. For MTP training, inspect the model with its head attached.")
     return "\n".join(lines)
 
 
-def inspect_model(model, *, verbose=False):
-    """Return a grouping report for the model's current trainable parameters."""
+def inspect_model(model, *, verbose=False, **options):
+    """Preview live groups with the same keyword options as HybridMuonAdamW."""
     tensors = ((name, p.shape, p.requires_grad) for name, p in model.named_parameters())
-    return _report(f"Model: {type(model).__name__} (shared parameters counted once)", tensors, verbose)
+    return _report(f"Model: {type(model).__name__} (shared parameters counted once)", tensors, verbose, options)
 
 
 def _checkpoint_shapes(directory):
@@ -82,8 +82,8 @@ def _checkpoint_shapes(directory):
             raise ValueError(f"{path}: {exc}") from exc
 
 
-def inspect_checkpoint(directory, *, verbose=False):
-    """Preview the grouping of stored tensors without loading their values."""
+def inspect_checkpoint(directory, *, verbose=False, **options):
+    """Preview stored tensors with the same keyword options as HybridMuonAdamW."""
     path = Path(directory)
     title = f"Checkpoint: {path.name} (stored tensors; assumes all trainable)"
-    return _report(title, _checkpoint_shapes(path), verbose)
+    return _report(title, _checkpoint_shapes(path), verbose, options)

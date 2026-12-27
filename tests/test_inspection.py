@@ -1,13 +1,17 @@
 import importlib.util
+import io
 import json
 import tempfile
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest.mock import patch
 
 import torch
 from torch import nn
 
 from hybrid_muon import HybridMuonAdamW, inspect_model
+from hybrid_muon.__main__ import main
 from hybrid_muon.inspection import inspect_checkpoint
 
 
@@ -47,3 +51,25 @@ class InspectionTests(unittest.TestCase):
             self.assertRegex(report, r"adamw_decay\s+1\s+6\s+50.00%")
             self.assertIn("MTP: 1 matching", report)
             self.assertIn("1 possible fused projection", report)
+
+            config = path / "groups.json"
+            options = {
+                "muon_config": {"lr": 0.0003},
+                "group_rules": [
+                    {
+                        "name": "fused",
+                        "kind": "muon",
+                        "match": "model.layers.*.attn.qkv.weight",
+                        "lr": 0.0001,
+                    }
+                ],
+            }
+            config.write_text(json.dumps(options), encoding="utf-8")
+            argv = ["hybrid_muon", "inspect", directory, "--config", str(config), "--verbose"]
+            with patch("sys.argv", argv), redirect_stdout(io.StringIO()) as output:
+                main()
+            report = output.getvalue().strip()
+            self.assertEqual(report, inspect_checkpoint(path, verbose=True, **options))
+            self.assertRegex(report, r"fused \(muon\)\s+1\s+6\s+50.00%\s+0.0001")
+            self.assertIn("0.0003", report)
+            self.assertNotIn("possible fused", report)

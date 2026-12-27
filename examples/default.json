@@ -1,0 +1,6 @@
+{
+  "muon_config": {"lr": 5e-5, "scale_mode": "native", "weight_decay": 0.005},
+  "adamw_lr": 1.5e-5,
+  "adamw_weight_decay": 0.01,
+  "group_rules": []
+}

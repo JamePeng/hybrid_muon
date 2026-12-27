@@ -41,6 +41,8 @@ for group in optimizer.param_groups:
     print(group["name"], group["lr"], group["weight_decay"], group["param_names"])
 ```
 
+**Qwen3.5-4B 的六个敏感投影例外默认关闭。** 直接调用 `HybridMuonAdamW(model)` 即可沿用原始分组。单独调整学习率或权重衰减也会沿用该分组。[如何开启或关闭六个敏感投影例外](#如何开启或关闭六个敏感投影例外)
+
 在 PyTorch 训练循环中，先调用 `optimizer.zero_grad()` 清空梯度，完成前向传播（forward pass）和反向传播（backward pass）后，再调用 `optimizer.step()` 更新参数。
 
 ## 参数分组
@@ -53,7 +55,7 @@ from hybrid_muon import inspect_model
 print(inspect_model(model))  # Set verbose=True to list all grouped tensors.
 ```
 
-要预览本地检查点（checkpoint），先安装 `safetensors`，再运行 `python -m hybrid_muon inspect "/path/to/model"`。加上 `--verbose` 可列出所有张量的名称和形状。命令行工具只读取张量头部信息，按所有已存张量均可训练来统计。挂载可选模块或冻结层之后，用模型对象调用 `inspect_model` 即可查看实际分组。两种报告都复用优化器的分组规则，并显示默认超参数。
+要预览本地检查点（checkpoint），先安装 `safetensors`，再运行 `python -m hybrid_muon inspect "/path/to/model"`。加上 `--verbose` 可列出所有张量的名称和形状。命令行工具只读取张量头部信息，按所有已存张量均可训练来统计。挂载可选模块或冻结层之后，用模型对象调用 `inspect_model` 即可查看实际分组。两种报告都会显示各组配置的基础学习率（base learning rate）和权重衰减（weight decay）。
 
 注意力层和多层感知机（multilayer perceptron，MLP）的投影矩阵负责混合特征。Muon 对动量更新（momentum update）做近似正交化（orthogonalization），减弱最大奇异值对应方向对更新的支配作用。AdamW 则按元素调整步长，让词嵌入、归一化缩放参数和偏置根据各自的梯度统计量更新。Muon 和 AdamW 的学习率可以独立设置。[Muon 原始设计](https://kellerjordan.github.io/posts/muon/)
 
@@ -66,19 +68,86 @@ print(inspect_model(model))  # Set verbose=True to list all grouped tensors.
 | 归一化参数、偏置、标量和向量（Normalization, biases, scalars, and vectors） | `self_attn.q_norm.weight`、`mlp.up_proj.bias` | `adamw_no_decay` | 1.5e-5 | 0 |
 | 其他可训练权重（Other trainable weights） | `linear_attn.in_proj_a.weight`、`linear_attn.in_proj_b.weight`、`linear_attn.conv1d.weight`、`mtp.fc.weight` | `adamw_decay` | 1.5e-5 | 0.01 |
 
-构造优化器时只遍历一次 `model.named_parameters()`，跳过冻结参数（frozen parameters），共享权重（tied weights）只计一次。进入 Muon 组需要同时满足三个条件：权重是**二维张量**，名称包含 `.layers.`，且后缀匹配表中的投影权重。剩余参数中，标量、一维张量，以及名称包含 `norm`、`bias`、`embed_tokens` 或 `lm_head` 的张量使用零衰减 AdamW，其余使用带权重衰减的 AdamW。
+构造优化器时只遍历一次 `model.named_parameters()`，跳过冻结参数（frozen parameters），共享权重（tied weights）只计一次。默认情况下，进入 Muon 组需要同时满足三个条件：权重是**二维张量**，名称包含 `.layers.`，且后缀匹配表中的投影权重。剩余参数中，标量、一维张量，以及名称包含 `norm`、`bias`、`embed_tokens` 或 `lm_head` 的张量使用零衰减 AdamW，其余使用带权重衰减的 AdamW。
 
 以 Qwen3.5 的多词元预测（multi-token prediction，MTP）头为例，`mtp.layers.0.self_attn.q_proj.weight` 使用 Muon，`mtp.fc.weight` 使用带衰减的 AdamW，`mtp.norm.weight` 使用零衰减 AdamW。请将已挂载 MTP 头的模型传入优化器。适配其他架构时，可用快速开始示例中的 `param_names` 核对分组。即使使用适配器（adapters），也至少要有一个匹配的投影权重参与训练，才能成功构造优化器。[Qwen3、Qwen3.5 和 Qwen3.8-27B 的层结构与预期分组数量（英文）](docs/qwen-models.md)
 
+### 自定义参数组（Custom groups）与逐层学习率（Per-layer learning rates）
+
+`inspect_model`、`inspect_checkpoint` 和 `HybridMuonAdamW` 可以共用同一份配置。下面以 Qwen3.5-4B 为例，MLP 门控投影（gate projection）使用 Muon 默认学习率，自注意力输出投影（attention output projection）使用 Muon `3e-5`，其中第 11 层的输出投影单独使用 AdamW。
+
+```python
+from hybrid_muon import HybridMuonAdamW, inspect_model
+
+options = {
+    "muon_projections": ["mlp.gate_proj"],
+    "group_rules": [
+        {"name": "attention_out", "kind": "muon", "lr": 3e-5,
+         "match": "model.layers.*.self_attn.o_proj.weight"},
+        {"name": "layer_11", "kind": "adamw_decay", "lr": 1.5e-5,
+         "match": "model.layers.11.self_attn.o_proj.weight"},
+    ],
+}
+print(inspect_model(model, **options))
+optimizer = HybridMuonAdamW(model, **options)
+```
+
+- `muon_projections` 用模块名后缀替换 `.layers.` 下的默认投影列表。省略时沿用默认列表，传入 `[]` 时仅通过 `group_rules` 指定 Muon 矩阵。
+- 每条规则建立一个具名 PyTorch 参数组（parameter group）。`name` 必须唯一，`kind` 可选 `muon`、`adamw_decay` 或 `adamw_no_decay`。各组继承对应类型的设置，可单独指定 `lr` 和 `weight_decay`。零衰减组的权重衰减必须为 0，Muon 只接受二维矩阵。
+- `match` 接受完整参数名、通配模式（glob pattern）或两者组成的列表。匹配区分大小写，`*` 可以跨越点号。精确名称优先于通配模式，其余参数按默认规则分组。每个匹配项都必须命中已有参数名，同级规则冲突时会报错。冻结参数会跳过，空组仅在预检报告中显示。
+- 对 Qwen，`model.layers.` 也能匹配 `model.language_model.layers.`。用 `mtp.layers.` 可单独选择 MTP 头。断点续训（checkpoint resume）时，组名、类型、顺序和参数归属须与保存时一致。加载优化器状态会恢复保存的学习率。
+
 ### Qwen3.5-4B 监督微调（SFT）的六个投影例外与独立 MTP 训练阶段
 
-在 Qwen3.5-4B 的监督微调（supervised fine-tuning，SFT）实验中，作者观察到，使用较高的 Muon 学习率更新下表六个文本解码器矩阵时，模型会出现循环生成（repetitive generation）。作者在训练脚本中将这六个矩阵分给 AdamW，基础学习率（base learning rate）为 `1.5e-5`，权重衰减（weight decay）为 `0.01`。其余选中使用 Muon 的文本解码器投影采用 `native` 缩放，基础学习率为 `5e-5`。这些逐层例外由训练脚本设置，下方的检查点预检示例展示的是优化器包的默认分组。
+在 Qwen3.5-4B 的监督微调（supervised fine-tuning，SFT）实验中，作者观察到，使用较高的 Muon 学习率更新下表六个文本解码器矩阵时，模型会出现循环生成（repetitive generation）。特化配置将这六个矩阵分入 AdamW 的 `sensitive` 组，基础学习率为 `1.5e-5`，权重衰减为 `0.01`。其余选中的投影采用 Muon 的 `native` 缩放，基础学习率为 `5e-5`。
 
 | 投影权重（Projection weight） | 解码器层号，从 0 开始（Decoder layer indices, zero-based） |
 | --- | --- |
 | `self_attn.o_proj.weight` | 11, 15, 31 |
 | `mlp.down_proj.weight` | 19, 22 |
 | `linear_attn.out_proj.weight` | 21 |
+
+#### 如何开启或关闭六个敏感投影例外
+
+**训练时**，用训练脚本中的本地开关 `USE_SENSITIVE_OVERRIDES` 选择配置文件。两份文件只有 `group_rules` 不同。请在仓库根目录运行示例，或修改配置文件路径。
+
+| 开关（Switch） | 配置文件（Configuration file） | 效果（Effect） |
+| --- | --- | --- |
+| `False` | [default.json](examples/default.json) | 使用与 `HybridMuonAdamW(model)` 相同的默认分组和超参数。 |
+| `True` | [qwen3.5-4b-sensitive.json](examples/qwen3.5-4b-sensitive.json) | 将上表六个 Qwen3.5-4B 投影从 Muon 切换到 AdamW。 |
+
+```python
+import json
+from pathlib import Path
+from hybrid_muon import HybridMuonAdamW, inspect_model
+
+USE_SENSITIVE_OVERRIDES = False
+filename = "qwen3.5-4b-sensitive.json" if USE_SENSITIVE_OVERRIDES else "default.json"
+options = json.loads((Path("examples") / filename).read_text(encoding="utf-8"))
+
+print(inspect_model(model, **options))
+optimizer = HybridMuonAdamW(model, **options)
+```
+
+如果还要保留其他自定义设置，只需删除 `sensitive` 这一条规则。要清除所有具名规则，可在 JSON 中写入 `"group_rules": []`。省略 `muon_projections` 可恢复原始投影列表。切换分组后可以复用模型权重，优化器状态需要重新初始化。
+
+**检查点预检（checkpoint inspection）** 的第一条命令加载默认配置，第二条加载特化配置。`--config` 仅对本次预检生效，训练时也要把同一份配置传给优化器。
+
+```sh
+python -m hybrid_muon inspect "/path/to/Qwen3.5-4B" --config examples/default.json
+python -m hybrid_muon inspect "/path/to/Qwen3.5-4B" --config examples/qwen3.5-4b-sensitive.json
+```
+
+开启后，报告中的 `sensitive (adamw_decay)` 组应包含 **6 个张量，共 89,128,960 个参数**。下表按张量数统计，完整检查点还包含视觉模块和 MTP。
+
+| 范围（Scope） | 逐层例外（Overrides） | Muon | AdamW 有衰减（Decay） | 敏感组（Sensitive, AdamW decay） | AdamW 无衰减（No decay） |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 文本主干（Text backbone） | 关闭（Off） | 200 | 72 | 0 | 154 |
+| 文本主干（Text backbone） | 开启（On） | 194 | 72 | 6 | 154 |
+| 完整检查点（Full checkpoint） | 关闭（Off） | 207 | 173 | 0 | 358 |
+| 完整检查点（Full checkpoint） | 开启（On） | 201 | 173 | 6 | 358 |
+
+#### 单独训练 MTP（Separate MTP training）
 
 在作者的 Qwen3.5-4B 监督微调实验中，联合训练主干（backbone）和 MTP 头时，训练效果更差。联合训练时，MTP 损失会沿主干的隐藏状态（hidden states）反向传播（backpropagation），因此上表六个投影会同时接收两个训练目标的梯度。作者观察到，这似乎放大了这些投影对参数更新的敏感性。在这组实验中，分两个阶段训练得到的结果更可靠。
 

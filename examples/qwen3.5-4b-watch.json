@@ -1,0 +1,16 @@
+{
+  "muon_config": {"lr": 5e-5, "scale_mode": "native", "weight_decay": 0.005},
+  "adamw_lr": 1.5e-5,
+  "adamw_weight_decay": 0.01,
+  "group_rules": [
+    {
+      "name": "watch",
+      "kind": "muon",
+      "match": [
+        "model.layers.0.linear_attn.out_proj.weight",
+        "model.layers.31.self_attn.o_proj.weight",
+        "model.layers.31.mlp.down_proj.weight"
+      ]
+    }
+  ]
+}

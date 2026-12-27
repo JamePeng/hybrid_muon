@@ -16,6 +16,10 @@ Use `HybridMuonAdamW(model)` for all three checkpoints. The examples below show 
 
 **Qwen3.8-27B.** This checkpoint declares `model_type="qwen3_5"` and `Qwen3_5ForConditionalGeneration`. Its dense decoder uses the same projection paths as Qwen3.5-4B, giving **400 text-backbone Muon matrices**: 48 × 6 + 16 × 7. Both `lm_head.weight` and the separate token embedding use AdamW without decay. These assignments describe this package's defaults on the 27B checkpoint.
 
+### Qwen3.5-4B text SFT
+
+Keep the default 200 Muon projections for a baseline. The optional [watch configuration](../examples/qwen3.5-4b-watch.json) splits them into 197 regular and three named Muon tensors with identical update settings. It lists the linear-attention output in block 0 and both residual outputs in block 31. The [single-step measurements](benchmarks/qwen3.5-4b/README.md) cover this checkpoint only. Validate longer generations and loss after warm-up before introducing exceptions. See [configuration and MTP staging](../README.md#qwen35-4b-sft) for details.
+
 ## 2. Choose the trainable modules before building the optimizer
 
 Start with the model returned by your own loader, placed on its training device. For Qwen3, pass the causal language model directly. For Qwen3.5-4B and Qwen3.8-27B, pass the full conditional-generation model for vision-language training. Its trainable vision weights enter the AdamW groups. For text-only updates on that same wrapper, freeze its vision encoder first:

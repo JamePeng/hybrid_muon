@@ -56,7 +56,8 @@ def inspect_model(model, *, verbose=False, **options):
     return _report(f"Model: {type(model).__name__} (shared parameters counted once)", tensors, verbose, options)
 
 
-def _checkpoint_shapes(directory):
+def _checkpoint_entries(directory):
+    """Yield names and their open shard. Consume each entry before advancing."""
     from safetensors import SafetensorError, safe_open
 
     index = directory / "model.safetensors.index.json"
@@ -76,10 +77,20 @@ def _checkpoint_shapes(directory):
     for path, names in shards.items():
         try:
             with safe_open(str(path), framework="pt", device="cpu") as shard:
-                for name in sorted(shard.keys() if names is None else names):
-                    yield name, shard.get_slice(name).get_shape(), True
+                keys = shard.keys()
+                if names is not None:
+                    missing = set(names).difference(keys)
+                    if missing:
+                        raise ValueError(f"{path}: missing indexed tensor {min(missing)}")
+                for name in sorted(keys if names is None else names):
+                    yield name, shard
         except SafetensorError as exc:
             raise ValueError(f"{path}: {exc}") from exc
+
+
+def _checkpoint_shapes(directory):
+    for name, shard in _checkpoint_entries(directory):
+        yield name, shard.get_slice(name).get_shape(), True
 
 
 def inspect_checkpoint(directory, *, verbose=False, **options):

@@ -41,7 +41,7 @@ for group in optimizer.param_groups:
     print(group["name"], group["lr"], group["weight_decay"], group["param_names"])
 ```
 
-**The six Qwen3.5-4B overrides are off by default.** `HybridMuonAdamW(model)` uses the original projection rules. Setting only the learning rates or weight decay also keeps those assignments. [Enable or disable the six overrides](#switching-the-six-overrides-on-or-off)
+For [Qwen3.5-4B SFT](#qwen35-4b-sft), start with the default projection rules. You can list selected matrices separately without changing their optimizer or learning rate.
 
 In a PyTorch loop, call `optimizer.zero_grad()`, run the forward and backward passes, then call `optimizer.step()`.
 
@@ -74,7 +74,7 @@ For example, in a Qwen3.5 multi-token prediction (MTP) head, `mtp.layers.0.self_
 
 ### Custom groups and per-layer learning rates
 
-Pass the same options to `inspect_model`, `inspect_checkpoint` and `HybridMuonAdamW`. This Qwen3.5-4B example selects MLP gates at the default Muon rate, adds attention output projections at `3e-5`, and routes layer 11's attention output to AdamW.
+Pass the same options to `inspect_model`, `inspect_checkpoint` and `HybridMuonAdamW`. This example illustrates rule precedence. MLP gates use the default Muon rate, attention output projections use Muon at `3e-5`, and the exact match for layer 11 takes precedence and uses AdamW.
 
 ```python
 from hybrid_muon import HybridMuonAdamW, inspect_model
@@ -97,62 +97,65 @@ optimizer = HybridMuonAdamW(model, **options)
 - `match` accepts one full parameter name or shell-style pattern, or a list of them. Matching is case-sensitive and `*` can span dots. Exact names take precedence over patterns, then the default classifier applies. Every selector must match an existing name. Conflicting rules at the same priority raise an error. Frozen weights stay frozen. Empty groups appear only in the report.
 - For Qwen, `model.layers.` also matches the wrapped `model.language_model.layers.` prefix. Use `mtp.layers.` to target the MTP head separately. On resume, preserve group names, kinds, order and parameter assignments. The checkpoint restores the saved learning rates.
 
-### Qwen3.5-4B SFT with six projection overrides and a separate MTP stage
+### Experimental static weight analysis
 
-In Qwen3.5-4B supervised fine-tuning (SFT), the project author observed repetitive generation when the six text decoder matrices below were updated with a higher Muon learning rate. The optional overrides assign them to the `sensitive` AdamW group at `1.5e-5` with weight decay `0.01`. Other selected projections use Muon with `native` scaling at `5e-5`.
+Use `analyze` to find unusual weights among the default Muon projections. It reads individual matrices from local `safetensors` shards on CPU. The example restricts the scan to the Qwen3.5-4B text decoder. Omit `--prefix` to include all matching modules.
 
-| Projection weight | Decoder layer indices (zero-based) |
-| --- | --- |
-| `self_attn.o_proj.weight` | 11, 15, 31 |
-| `mlp.down_proj.weight` | 19, 22 |
-| `linear_attn.out_proj.weight` | 21 |
+```sh
+python -m hybrid_muon analyze "/path/to/Qwen3.5-4B" --prefix model.language_model.layers. --top 20 --report ranking.json --output candidates.json
+python -m hybrid_muon inspect "/path/to/Qwen3.5-4B" --config candidates.json
+```
 
-#### Switching the six overrides on or off
+The Python API `analyze_checkpoint(directory, prefix="")` returns the same report as `--report`. It compares matrices with the same module path (ignoring the layer index) and shape. Groups with fewer than four matrices appear under `unscored`. The score is the median of three robustly standardized log metrics: the size of an ideal native Muon step relative to the weight norm, spectral concentration estimated by power iteration, and the ratio of RMS row norm to the 10th percentile row norm.
 
-**Training.** Set the local `USE_SENSITIVE_OVERRIDES` switch in your training script to choose a file. The two files differ only in `group_rules`. Run from the repository root or adjust the paths.
+`--top` controls the display. Optional `--output` writes proposed AdamW rules for scores of at least 3. Review the file before using it for training. None of the 200 Qwen3.5-4B text projections crossed that threshold. This scan only reads weights. It cannot measure update sensitivity, validation loss or generation loops.
 
-| Switch | Configuration file | Effect |
-| --- | --- | --- |
-| `False` | [default.json](examples/default.json) | Uses the same groups and settings as `HybridMuonAdamW(model)`. |
-| `True` | [qwen3.5-4b-sensitive.json](examples/qwen3.5-4b-sensitive.json) | Moves the six Qwen3.5-4B projections above from Muon to AdamW. |
+### Qwen3.5-4B SFT
+
+**Start with the default groups.** Keep the selected text projections on native Muon at `5e-5` with weight decay `0.005`. AdamW uses `1.5e-5` with decay `0.01` or zero for the no-decay group.
+
+| Configuration | When to use it | Text projections on Muon |
+| --- | --- | ---: |
+| [default.json](examples/default.json) | Ordinary SFT, equivalent to `HybridMuonAdamW(model)` | 200 |
+| [qwen3.5-4b-watch.json](examples/qwen3.5-4b-watch.json) | List three projections in a named `watch` group with the same Muon settings | 197 + 3 |
+
+The optional `watch` group contains `0.linear_attn.out_proj`, `31.self_attn.o_proj` and `31.mlp.down_proj` (zero-based). It inherits Muon's learning rate and decay. Use its `param_names` for your own logging. The optimizer does not collect metrics or switch groups automatically.
+
+**Why these three?** A [single-step study](docs/benchmarks/qwen3.5-4b/README.md) compared real gradient updates on 64 output projections. Block 31's MLP changed predictions most at all eight settings. Block 0's linear attention ranked second for Muon and block 31's attention ranked second for AdamW. At equal weight update norms, Muon caused less prediction drift at all 64 sites, while AdamW gave lower validation loss at 62. Eight short generation prompts did not reproduce sustained loops. Check validation loss and longer generations after warm-up before changing rates or routing.
+
+<details>
+<summary>Choose a configuration and verify the groups</summary>
+
+Set `filename` to either filename above. Run from the repository root or adapt the path. Use the same file for inspection and training.
 
 ```python
 import json
 from pathlib import Path
 from hybrid_muon import HybridMuonAdamW, inspect_model
 
-USE_SENSITIVE_OVERRIDES = False
-filename = "qwen3.5-4b-sensitive.json" if USE_SENSITIVE_OVERRIDES else "default.json"
+filename = "default.json"
 options = json.loads((Path("examples") / filename).read_text(encoding="utf-8"))
-
 print(inspect_model(model, **options))
 optimizer = HybridMuonAdamW(model, **options)
 ```
 
-To keep your other settings, remove only the `sensitive` rule. Set `"group_rules": []` to clear all named rules. Omit `muon_projections` to restore the original projection list. Changing group membership requires a fresh optimizer. You can reuse the model weights.
-
-**Checkpoint preview.** Run the first command for defaults and the second for the six overrides. `--config` applies only to that inspection. Pass the same options to the optimizer in your training script.
-
 ```sh
 python -m hybrid_muon inspect "/path/to/Qwen3.5-4B" --config examples/default.json
-python -m hybrid_muon inspect "/path/to/Qwen3.5-4B" --config examples/qwen3.5-4b-sensitive.json
+python -m hybrid_muon inspect "/path/to/Qwen3.5-4B" --config examples/qwen3.5-4b-watch.json
 ```
 
-With the overrides enabled, look for `sensitive (adamw_decay)` with **6 tensors and 89,128,960 parameters**. The full checkpoint includes vision and MTP weights.
+With the vision encoder frozen and MTP absent, expect 72 AdamW decay tensors and 154 no-decay tensors, plus any named group. The full checkpoint includes seven more Muon projections from MTP. The `watch (muon)` entry contains 3 tensors with 44,564,480 parameters in either scope.
 
-| Scope | Overrides | Muon | AdamW decay | Sensitive (AdamW decay) | AdamW no decay |
-| --- | --- | ---: | ---: | ---: | ---: |
-| Text backbone | Off | 200 | 72 | 0 | 154 |
-| Text backbone | On | 194 | 72 | 6 | 154 |
-| Full checkpoint | Off | 207 | 173 | 0 | 358 |
-| Full checkpoint | On | 201 | 173 | 6 | 358 |
+Switching between the default and `watch` configurations changes group membership. Reuse the model weights and initialize a fresh optimizer.
+
+</details>
 
 #### Separate MTP training
 
-In the author's Qwen3.5-4B SFT experiments, training the backbone and MTP head together produced worse results. During joint training, the MTP loss backpropagates through the backbone hidden states, so the six projections above receive gradients from both objectives. The author observed that this appeared to amplify their sensitivity. Two separate training stages gave more reliable results in these runs.
+The author's Qwen3.5-4B runs were more reliable with separate training stages. Joint MTP loss can propagate through backbone hidden states. The single-step study excluded MTP and cannot attribute the earlier behavior to individual projections.
 
-1. Fine-tune the backbone on next-token prediction with MTP disabled, using the projection overrides above.
-2. Load the fine-tuned backbone and freeze it, including the shared token embeddings and output head. Attach the pretrained MTP head and update only its parameters on the MTP loss.
+1. Fine-tune the backbone on next-token prediction with MTP disabled.
+2. Freeze the fine-tuned backbone, including shared embeddings and the output head. Attach the pretrained MTP head and update only its own parameters.
 
 ### Qwen checkpoint inspection examples
 

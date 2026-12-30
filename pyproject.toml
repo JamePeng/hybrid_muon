@@ -5,7 +5,8 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "hybrid-muon"
 dynamic = ["version"]
-description = "Hybrid whole-matrix Muon and AdamW for dense Qwen-style language models"
+authors = [{ name = "JamePeng", email = "jame_peng@sina.com" }]
+description = "A hybrid PyTorch optimizer combining Muon and AdamW with configurable parameter groups, per-layer learning rates, and checkpoint analysis."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = ["torch>=2.10"]

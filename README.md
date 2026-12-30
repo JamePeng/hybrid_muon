@@ -2,7 +2,7 @@
 
 English · [简体中文](README_zh.md)
 
-A PyTorch optimizer that applies Muon to selected projection matrices and AdamW to the remaining trainable parameters.
+A hybrid PyTorch optimizer combining Muon and AdamW with configurable parameter groups, per-layer learning rates, and checkpoint analysis.
 
 Python 3.10+ · PyTorch 2.10+ · [Package version](src/hybrid_muon/__init__.py) · [Changelog](changelog.md)
 

@@ -2,7 +2,7 @@
 
 [English](README.md) · 简体中文
 
-这个 PyTorch 优化器（optimizer）按参数分组：选定的投影矩阵（projection matrices）使用 Muon，其余可训练参数（trainable parameters）使用 AdamW。
+Hybrid Muon 是一款结合 Muon 和 AdamW 的 PyTorch 混合优化器（hybrid optimizer），支持自定义参数分组（configurable parameter groups）、逐层学习率（per-layer learning rates）和检查点分析（checkpoint analysis）。
 
 Python 3.10+ · PyTorch 2.10+ · [当前版本](src/hybrid_muon/__init__.py) · [更新日志（Changelog）](changelog.md)
 
